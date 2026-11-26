@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -537,6 +538,82 @@ func TestCommandRunKeepsRunningAndResultAfterHome(t *testing.T) {
 	require.Equal(t, "Menu", texts[len(texts)-1])
 	// Start menu is removed when the command starts; Home does not remove Running or the result.
 	require.Equal(t, 1, srv.deletes)
+}
+
+func TestReclickStopsPreviousRunAndDropsItsResult(t *testing.T) {
+	srv := &apiServer{}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	var calls int32
+	firstCtx := make(chan context.Context, 1)
+	secondStarted := make(chan struct{})
+	fake := &executor.FakeExecutor{Fn: func(ctx context.Context, _ executor.Spec) (executor.Result, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			firstCtx <- ctx
+			<-ctx.Done()
+			return executor.Result{ExitCode: -1}, ctx.Err()
+		}
+		close(secondStarted)
+		return executor.Result{ExitCode: 0, Stdout: "final-output"}, nil
+	}}
+
+	cfg := &config.Config{
+		Telegram: config.TelegramConfig{
+			API: ts.URL, BotToken: "123:ABC", AllowedUsers: []string{"42"},
+		},
+		Menu: []config.ButtonNode{
+			{Name: "Echo", Type: "button", Function: "command", Command: "echo hi"},
+		},
+	}
+	cfg.ApplyDefaults()
+
+	app := bot.NewApp(cfg, function.NewRegistry(), fake, nil)
+	b, err := app.NewBotWithOptions(
+		tgbot.WithHTTPClient(5*time.Second, ts.Client()),
+		tgbot.WithServerURL(ts.URL),
+		tgbot.WithSkipGetMe(),
+		tgbot.WithNotAsyncHandlers(),
+	)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	b.ProcessUpdate(ctx, startCommandUpdate(42, "admin", "/start"))
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		b.ProcessUpdate(ctx, textUpdate(42, "admin", "Echo"))
+	}()
+
+	var first context.Context
+	select {
+	case first = <-firstCtx:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first run never started")
+	}
+
+	go func() {
+		defer wg.Done()
+		b.ProcessUpdate(ctx, textUpdate(42, "admin", "Echo"))
+	}()
+
+	select {
+	case <-secondStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second run never started")
+	}
+	require.Error(t, first.Err(), "re-click must cancel the previous run")
+
+	wg.Wait()
+
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	texts := strings.Join(visibleTexts(srv), "\n")
+	require.Contains(t, texts, "final-output")
+	require.NotContains(t, texts, "context canceled", "stopped run's result must not be delivered")
+	require.Equal(t, 1, strings.Count(texts, "Button: Echo"), "only the surviving run should report a result")
 }
 
 func TestResultKeepsCategoryMenuKeyboard(t *testing.T) {

@@ -24,12 +24,13 @@ import (
 
 // App wires config, functions, executor and Telegram handlers.
 type App struct {
-	Cfg       *config.Config
-	Registry  *function.Registry
-	Exec      executor.Executor
-	Index     *Index
-	Log       *slog.Logger
-	TreeState *TreeStateManager
+	Cfg        *config.Config
+	Registry   *function.Registry
+	Exec       executor.Executor
+	Index      *Index
+	Log        *slog.Logger
+	TreeState  *TreeStateManager
+	runs       *runGuard
 	httpClient *http.Client
 
 	navMu     sync.Mutex
@@ -43,8 +44,8 @@ type App struct {
 }
 
 type userMenu struct {
-	nodeID           string
-	page             int
+	nodeID string
+	page   int
 	// messageID is the last navigation screen (menu, confirm, or run prompt).
 	// Running and command results are not stored here, so they stay in the chat.
 	messageID        int
@@ -84,6 +85,7 @@ func NewApp(cfg *config.Config, reg *function.Registry, exec executor.Executor, 
 		Index:      idx,
 		Log:        log,
 		TreeState:  NewTreeStateManager(home),
+		runs:       newRunGuard(),
 		httpClient: client,
 		nav:        make(map[int64]userMenu),
 		confirms:   make(map[int64]confirmWait),
@@ -527,8 +529,8 @@ func (a *App) currentReplyMarkup(userID int64) models.ReplyMarkup {
 	return view.Reply
 }
 
-func (a *App) showStatus(ctx context.Context, b *bot.Bot, chatID, userID int64, text string) {
-	a.sendKeep(ctx, b, chatID, text, a.currentReplyMarkup(userID), "")
+func (a *App) showStatus(ctx context.Context, b *bot.Bot, chatID, userID int64, text string) *models.Message {
+	return a.sendKeep(ctx, b, chatID, text, a.currentReplyMarkup(userID), "")
 }
 
 // sendNav shows a navigation screen (menu, confirm, or run prompt) and
@@ -739,14 +741,12 @@ func (a *App) executeButton(ctx context.Context, b *bot.Bot, chatID int64, user 
 		env[k] = v
 	}
 
-	a.deleteNavMessage(ctx, b, chatID, user.ID)
 	label := node.Label()
 	if input != "" {
 		label = fmt.Sprintf("%s (%s)", label, input)
 	}
-	a.showStatus(ctx, b, chatID, user.ID, fmt.Sprintf("Running: %s …", label))
 
-	res, err := a.Exec.Run(ctx, executor.Spec{
+	a.runScript(ctx, b, chatID, user.ID, node, executor.Spec{
 		UserID:   user.ID,
 		ButtonID: node.ID,
 		Button:   node.Name,
@@ -756,9 +756,34 @@ func (a *App) executeButton(ctx context.Context, b *bot.Bot, chatID int64, user 
 		Env:      env,
 		Timeout:  timeout,
 		MaxBytes: a.Cfg.MaxOutputBytes,
-	})
+	}, fmt.Sprintf("Running: %s …", label))
+}
 
-	a.deliverResult(ctx, b, chatID, user.ID, node, res, err)
+// runScript runs a button's command under a cancellable lease. Clicking the
+// same button again stops this run (kills its process) and drops its result,
+// so accidental double-clicks never leave two scripts running or reporting.
+func (a *App) runScript(ctx context.Context, b *bot.Bot, chatID, userID int64, node *Node, spec executor.Spec, status string) {
+	key := runKey{userID: userID, buttonID: node.ID}
+	lease, runCtx, previous := a.runs.start(ctx, key)
+	defer a.runs.done(lease, key)
+
+	// Remove the stale "Running …" line from the run we just stopped.
+	if previous != nil && previous.statusID != 0 {
+		a.deleteMessage(ctx, b, previous.chatID, previous.statusID)
+	}
+
+	a.deleteNavMessage(ctx, b, chatID, userID)
+	statusMsg := a.showStatus(ctx, b, chatID, userID, status)
+	if statusMsg != nil {
+		a.runs.setStatus(lease, key, chatID, statusMsg.ID)
+	}
+
+	res, err := a.Exec.Run(runCtx, spec)
+	if !a.runs.current(lease, key) {
+		// A newer click superseded this run; its result is intentionally dropped.
+		return
+	}
+	a.deliverResult(ctx, b, chatID, userID, node, res, err)
 }
 
 func substituteInput(templateStr, input string) string {
@@ -781,10 +806,7 @@ func (a *App) executeRawCommand(ctx context.Context, b *bot.Bot, chatID int64, u
 		env[k] = v
 	}
 
-	a.deleteNavMessage(ctx, b, chatID, user.ID)
-	a.showStatus(ctx, b, chatID, user.ID, "Running: Run Command …")
-
-	res, err := a.Exec.Run(ctx, executor.Spec{
+	a.runScript(ctx, b, chatID, user.ID, node, executor.Spec{
 		UserID:   user.ID,
 		ButtonID: node.ID,
 		Button:   node.Name,
@@ -794,9 +816,7 @@ func (a *App) executeRawCommand(ctx context.Context, b *bot.Bot, chatID int64, u
 		Env:      env,
 		Timeout:  a.Cfg.Timeout.Duration,
 		MaxBytes: a.Cfg.MaxOutputBytes,
-	})
-
-	a.deliverResult(ctx, b, chatID, user.ID, node, res, err)
+	}, "Running: Run Command …")
 }
 
 func (a *App) deliverResult(ctx context.Context, b *bot.Bot, chatID, userID int64, node *Node, res executor.Result, err error) {

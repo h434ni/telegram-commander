@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -61,7 +62,9 @@ func NewShellExecutor(audit *slog.Logger) *ShellExecutor {
 	}
 }
 
-func (e *ShellExecutor) acquire(userID int64) func() {
+// acquire waits for the per-user slot. It returns an error instead of blocking
+// forever if the context is cancelled while the slot is held by another run.
+func (e *ShellExecutor) acquire(ctx context.Context, userID int64) (func(), error) {
 	e.mu.Lock()
 	ch, ok := e.queues[userID]
 	if !ok {
@@ -70,13 +73,21 @@ func (e *ShellExecutor) acquire(userID int64) func() {
 		e.queues[userID] = ch
 	}
 	e.mu.Unlock()
-	<-ch
-	return func() { ch <- struct{}{} }
+	select {
+	case <-ch:
+		return func() { ch <- struct{}{} }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Run executes the command for the given user, serializing per user ID.
+// Cancelling ctx kills the running process; a queued run is dropped entirely.
 func (e *ShellExecutor) Run(ctx context.Context, spec Spec) (Result, error) {
-	release := e.acquire(spec.UserID)
+	release, err := e.acquire(ctx, spec.UserID)
+	if err != nil {
+		return Result{}, err
+	}
 	defer release()
 
 	start := time.Now()
@@ -131,6 +142,18 @@ func (e *ShellExecutor) runOnce(ctx context.Context, spec Spec) (Result, error) 
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 
+	// Run the shell in its own process group so cancelling the context kills
+	// the whole script tree (including any children), not just the shell.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // best effort
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
+
 	var stdoutBuf, stderrBuf limitedBuffer
 	stdoutBuf.limit = maxBytes
 	stderrBuf.limit = maxBytes
@@ -142,6 +165,10 @@ func (e *ShellExecutor) runOnce(ctx context.Context, spec Spec) (Result, error) 
 	res.Stderr = stderrBuf.String()
 	res.Truncated = stdoutBuf.truncated || stderrBuf.truncated
 
+	if errors.Is(runCtx.Err(), context.Canceled) {
+		res.ExitCode = -1
+		return res, context.Canceled
+	}
 	if runCtx.Err() == context.DeadlineExceeded {
 		res.TimedOut = true
 		res.ExitCode = -1

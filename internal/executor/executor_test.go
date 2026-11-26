@@ -61,6 +61,65 @@ func TestFakeExecutor(t *testing.T) {
 	require.Equal(t, "ok", res.Stdout)
 }
 
+func TestCancelKillsRunningCommand(t *testing.T) {
+	ex := executor.NewShellExecutor(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var res executor.Result
+	go func() {
+		res, _ = ex.Run(ctx, executor.Spec{
+			UserID:  7,
+			Command: "sleep 30; echo finished",
+			Shell:   "/bin/sh",
+			Timeout: 5 * time.Second,
+		})
+		close(done)
+	}()
+
+	time.Sleep(100 * time.Millisecond) // let the command start
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled command did not stop")
+	}
+	require.NotContains(t, res.Stdout, "finished", "cancelled script must not keep running")
+}
+
+func TestCancelDropsQueuedRun(t *testing.T) {
+	ex := executor.NewShellExecutor(nil)
+	holdDone := make(chan struct{})
+	go func() {
+		_, _ = ex.Run(context.Background(), executor.Spec{
+			UserID: 9, Command: "sleep 0.3", Shell: "/bin/sh", Timeout: 5 * time.Second,
+		})
+		close(holdDone)
+	}()
+	time.Sleep(50 * time.Millisecond) // first run owns the per-user slot
+
+	queuedCtx, cancel := context.WithCancel(context.Background())
+	var res executor.Result
+	var err error
+	done := make(chan struct{})
+	go func() {
+		res, err = ex.Run(queuedCtx, executor.Spec{
+			UserID: 9, Command: "echo queued", Shell: "/bin/sh", Timeout: 5 * time.Second,
+		})
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond) // second run is waiting for the slot
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued run did not exit on cancel")
+	}
+	<-holdDone
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, res.Stdout, "cancelled queued run must not execute")
+}
+
 func TestPerUserSerial(t *testing.T) {
 	ex := executor.NewShellExecutor(nil)
 	started := make(chan struct{}, 2)
