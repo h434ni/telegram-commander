@@ -529,8 +529,8 @@ func (a *App) currentReplyMarkup(userID int64) models.ReplyMarkup {
 	return view.Reply
 }
 
-func (a *App) showStatus(ctx context.Context, b *bot.Bot, chatID, userID int64, text string) *models.Message {
-	return a.sendKeep(ctx, b, chatID, text, a.currentReplyMarkup(userID), "")
+func (a *App) showStatus(ctx context.Context, b *bot.Bot, chatID, userID int64, text string) {
+	a.sendKeep(ctx, b, chatID, text, a.currentReplyMarkup(userID), "")
 }
 
 // sendNav shows a navigation screen (menu, confirm, or run prompt) and
@@ -756,24 +756,27 @@ func (a *App) executeButton(ctx context.Context, b *bot.Bot, chatID int64, user 
 		Env:      env,
 		Timeout:  timeout,
 		MaxBytes: a.Cfg.MaxOutputBytes,
-	}, fmt.Sprintf("Running: %s …", label))
+	}, label)
 }
 
 // runScript runs a button's command under a cancellable lease. Clicking the
-// same button again stops this run (kills its process) and drops its result,
-// so accidental double-clicks never leave two scripts running or reporting.
-func (a *App) runScript(ctx context.Context, b *bot.Bot, chatID, userID int64, node *Node, spec executor.Spec, status string) {
+// same button again stops this run, marks its "Running …" message as canceled,
+// and drops its result, so accidental double-clicks never leave two scripts
+// running or reporting.
+func (a *App) runScript(ctx context.Context, b *bot.Bot, chatID, userID int64, node *Node, spec executor.Spec, label string) {
 	key := runKey{userID: userID, buttonID: node.ID}
-	lease, runCtx, previous := a.runs.start(ctx, key)
+	lease, runCtx, previous := a.runs.start(ctx, key, label)
 	defer a.runs.done(lease, key)
 
-	// Remove the stale "Running …" line from the run we just stopped.
+	// Turn the stale "Running …" line into an explicit cancellation record.
 	if previous != nil && previous.statusID != 0 {
-		a.deleteMessage(ctx, b, previous.chatID, previous.statusID)
+		a.markStatusCanceled(ctx, b, previous)
 	}
 
 	a.deleteNavMessage(ctx, b, chatID, userID)
-	statusMsg := a.showStatus(ctx, b, chatID, userID, status)
+	// No reply keyboard on purpose: Telegram refuses to edit messages that
+	// were sent with one, and this message must be editable on cancellation.
+	statusMsg := a.sendKeep(ctx, b, chatID, fmt.Sprintf("Running: %s …", label), nil, "")
 	if statusMsg != nil {
 		a.runs.setStatus(lease, key, chatID, statusMsg.ID)
 	}
@@ -784,6 +787,27 @@ func (a *App) runScript(ctx context.Context, b *bot.Bot, chatID, userID int64, n
 		return
 	}
 	a.deliverResult(ctx, b, chatID, userID, node, res, err)
+}
+
+// markStatusCanceled edits the superseded run's status message in place so the
+// chat keeps a clear record of why that run stopped. If Telegram still refuses
+// the edit, fall back to a fresh message with the same text.
+func (a *App) markStatusCanceled(ctx context.Context, b *bot.Bot, prev *runLease) {
+	text := fmt.Sprintf("Canceled by user: %s", prev.label)
+	callErr := a.telegramCall(ctx, prev.chatID, func() error {
+		_, err := b.EditMessageText(ctx, &bot.EditMessageTextParams{
+			ChatID:    prev.chatID,
+			MessageID: prev.statusID,
+			Text:      text,
+		})
+		return err
+	})
+	if callErr == nil {
+		return
+	}
+	a.Log.Warn("markStatusCanceled EditMessageText failed", "err", callErr)
+	a.deleteMessage(ctx, b, prev.chatID, prev.statusID)
+	a.sendKeep(ctx, b, prev.chatID, text, nil, "")
 }
 
 func substituteInput(templateStr, input string) string {
@@ -816,7 +840,7 @@ func (a *App) executeRawCommand(ctx context.Context, b *bot.Bot, chatID int64, u
 		Env:      env,
 		Timeout:  a.Cfg.Timeout.Duration,
 		MaxBytes: a.Cfg.MaxOutputBytes,
-	}, "Running: Run Command …")
+	}, "Run Command")
 }
 
 func (a *App) deliverResult(ctx context.Context, b *bot.Bot, chatID, userID int64, node *Node, res executor.Result, err error) {

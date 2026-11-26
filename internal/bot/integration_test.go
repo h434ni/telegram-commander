@@ -614,6 +614,71 @@ func TestReclickStopsPreviousRunAndDropsItsResult(t *testing.T) {
 	require.Contains(t, texts, "final-output")
 	require.NotContains(t, texts, "context canceled", "stopped run's result must not be delivered")
 	require.Equal(t, 1, strings.Count(texts, "Button: Echo"), "only the surviving run should report a result")
+
+	var canceledEdit bool
+	for _, m := range srv.messages {
+		if m["kind"] == "edit" && strings.Contains(fmt.Sprint(m["text"]), "Canceled by user: Echo") {
+			canceledEdit = true
+		}
+	}
+	require.True(t, canceledEdit, "superseded status message should be edited to 'Canceled by user'")
+}
+
+func TestCanceledStatusFallbackWhenUneditable(t *testing.T) {
+	srv := &apiServer{failEditMessageWithUneditable: true}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	var calls int32
+	firstCtx := make(chan context.Context, 1)
+	secondStarted := make(chan struct{})
+	fake := &executor.FakeExecutor{Fn: func(ctx context.Context, _ executor.Spec) (executor.Result, error) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			firstCtx <- ctx
+			<-ctx.Done()
+			return executor.Result{ExitCode: -1}, ctx.Err()
+		}
+		close(secondStarted)
+		return executor.Result{ExitCode: 0, Stdout: "ok"}, nil
+	}}
+
+	cfg := &config.Config{
+		Telegram: config.TelegramConfig{
+			API: ts.URL, BotToken: "123:ABC", AllowedUsers: []string{"42"},
+		},
+		Menu: []config.ButtonNode{
+			{Name: "Echo", Type: "button", Function: "command", Command: "echo hi"},
+		},
+	}
+	cfg.ApplyDefaults()
+	app := bot.NewApp(cfg, function.NewRegistry(), fake, nil)
+	b, err := app.NewBotWithOptions(
+		tgbot.WithHTTPClient(5*time.Second, ts.Client()),
+		tgbot.WithServerURL(ts.URL),
+		tgbot.WithSkipGetMe(),
+		tgbot.WithNotAsyncHandlers(),
+	)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	b.ProcessUpdate(ctx, startCommandUpdate(42, "admin", "/start"))
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); b.ProcessUpdate(ctx, textUpdate(42, "admin", "Echo")) }()
+	<-firstCtx
+	go func() { defer wg.Done(); b.ProcessUpdate(ctx, textUpdate(42, "admin", "Echo")) }()
+	<-secondStarted
+	wg.Wait()
+
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	var fallback bool
+	for _, m := range srv.messages {
+		if m["kind"] == "send" && strings.Contains(fmt.Sprint(m["text"]), "Canceled by user: Echo") {
+			fallback = true
+		}
+	}
+	require.True(t, fallback, "uneditable status should be replaced with a fresh canceled message")
 }
 
 func TestResultKeepsCategoryMenuKeyboard(t *testing.T) {

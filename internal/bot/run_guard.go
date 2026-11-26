@@ -17,6 +17,7 @@ type runKey struct {
 type runLease struct {
 	seq      uint64
 	cancel   context.CancelFunc
+	label    string
 	chatID   int64
 	statusID int
 }
@@ -37,8 +38,8 @@ func newRunGuard() *runGuard {
 
 // start cancels any in-flight run for key and returns a lease plus the
 // context the new run must use. The superseded lease (if any) is returned so
-// the caller can clean up its "Running …" status message.
-func (g *runGuard) start(parent context.Context, key runKey) (*runLease, context.Context, *runLease) {
+// the caller can mark its "Running …" message as canceled.
+func (g *runGuard) start(parent context.Context, key runKey, label string) (*runLease, context.Context, *runLease) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -50,7 +51,7 @@ func (g *runGuard) start(parent context.Context, key runKey) (*runLease, context
 	}
 
 	ctx, cancel := context.WithCancel(parent)
-	lease := &runLease{seq: n, cancel: cancel}
+	lease := &runLease{seq: n, cancel: cancel, label: label}
 	g.cur[key] = lease
 	return lease, ctx, previous
 }
