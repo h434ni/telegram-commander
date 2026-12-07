@@ -281,7 +281,7 @@ def send_telegram_legacy_fallback(bot_token, chat_id, text):
 
 def main():
     parser = argparse.ArgumentParser(description="Send PM2 status as native Telegram rich table")
-    parser.add_argument("--config", default="/home/ec2-user/apps/telegram-commander/config.yaml",
+    parser.add_argument("--config", default="/opt/apps/live/telegram-commander/config.yaml",
                         help="Path to telegram-commander config.yaml")
     parser.add_argument("--token", default=os.environ.get("TG_BOT_TOKEN"),
                         help="Telegram bot token")
