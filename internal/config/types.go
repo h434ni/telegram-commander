@@ -31,8 +31,9 @@ type Config struct {
 	// DeliveryRetryTTL is the total time to keep retrying before giving up.
 	DeliveryRetryTTL Duration `yaml:"delivery_retry_ttl"`
 
-	Logging LoggingConfig `yaml:"logging"`
-	Menu    []ButtonNode  `yaml:"menu"`
+	Logging        LoggingConfig `yaml:"logging"`
+	Menu           []ButtonNode  `yaml:"menu"`
+	LgyBotUsername string        `yaml:"lgy_bot_username"`
 
 	// functionDirectorySet is true when the key was present in YAML (even if empty).
 	functionDirectorySet bool

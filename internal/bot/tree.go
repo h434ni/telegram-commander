@@ -4,6 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html"
 	"io"
@@ -1644,6 +1648,10 @@ func (a *App) buildTreeRichMessageHTML(rootPath string, userID int64) (string, e
 					sb.WriteString(fmt.Sprintf("  <tg-button type=\"callback_data\" data=\"t:gzip:%s\">%s</tg-button>\n", tok, a.advDlLabel()))
 				}
 				sb.WriteString(fmt.Sprintf("  <tg-button type=\"callback_data\"%s data=\"t:hid:%s\">%s</tg-button>\n", a.toggleHiddenStyle(userID, sel), tok, a.toggleHiddenLabel()))
+				if lgyURL := a.buildLgyStartURL(sel); lgyURL != "" {
+					sb.WriteString(fmt.Sprintf("  <tg-button type=\"url\" url=\"%s\">%s</tg-button>\n",
+						html.EscapeString(lgyURL), a.openInLgyLabel()))
+				}
 				sb.WriteString("</tg-button-row>\n")
 			} else {
 				sb.WriteString(fmt.Sprintf("  <tg-button type=\"callback_data\" data=\"t:send:%s\">%s</tg-button>\n", tok, a.downloadFileLabel()))
@@ -1842,6 +1850,54 @@ func (a *App) advDlLabel() string {
 
 func (a *App) toggleHiddenLabel() string {
 	return "👁"
+}
+
+func (a *App) openInLgyLabel() string {
+	return "🚀"
+}
+
+// buildLgyStartURL builds a Telegram deep-link URL to open folderPath in linkgravity via /start.
+func (a *App) buildLgyStartURL(folderPath string) string {
+	if a.Cfg == nil {
+		return ""
+	}
+	botUsername := strings.TrimPrefix(strings.TrimSpace(a.Cfg.LgyBotUsername), "@")
+	if botUsername == "" {
+		return ""
+	}
+
+	compactPath := folderPath
+	if a.TreeState != nil {
+		if home := a.TreeState.Home(); home != "" {
+			if folderPath == home {
+				compactPath = "~"
+			} else if strings.HasPrefix(folderPath, home+string(filepath.Separator)) {
+				compactPath = "~" + folderPath[len(home):]
+			}
+		}
+	}
+
+	payload := "cwd_" + base64.RawURLEncoding.EncodeToString([]byte(compactPath))
+	if len(payload) > 64 {
+		var buf [8]byte
+		if _, err := crand.Read(buf[:]); err != nil {
+			return ""
+		}
+		token := hex.EncodeToString(buf[:])
+		data, err := json.Marshal(struct {
+			Cwd string `json:"cwd"`
+		}{Cwd: folderPath})
+		if err != nil {
+			return ""
+		}
+		tokFile := filepath.Join(os.TempDir(), "lgy_start_"+token+".json")
+		if err := os.WriteFile(tokFile, data, 0o600); err != nil {
+			return ""
+		}
+		payload = "tok_" + token
+	}
+
+	return fmt.Sprintf("https://t.me/%s?start=%s", botUsername, payload)
 }
 
 // toggleHiddenStyle returns the style attribute for the hidden-files toggle:

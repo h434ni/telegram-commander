@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -483,4 +484,31 @@ func TestTreeShowHiddenToggle_PerFolder(t *testing.T) {
 	require.Contains(t, htmlB2, `data="t:zip:`+tokB+`">📥</tg-button>`)
 	require.NotContains(t, htmlB2, `t:cfg`)
 	require.NotContains(t, htmlB2, `t:style`)
+}
+
+func TestBuildTreeRichMessageHTML_LgyButton(t *testing.T) {
+	tempDir := t.TempDir()
+	subDir := filepath.Join(tempDir, "proj")
+	require.NoError(t, os.Mkdir(subDir, 0o755))
+
+	app := &App{
+		Cfg: &config.Config{
+			LgyBotUsername: "@Myagyagentbot",
+		},
+		TreeState: NewTreeStateManager(tempDir),
+	}
+
+	app.TreeState.SetSelectedFolder(42, subDir)
+	htmlOut, err := app.buildTreeRichMessageHTML(tempDir, 42)
+	require.NoError(t, err)
+
+	expectedPayload := "cwd_" + base64.RawURLEncoding.EncodeToString([]byte("~/proj"))
+	expectedURL := "https://t.me/Myagyagentbot?start=" + expectedPayload
+	require.Contains(t, htmlOut, `<tg-button type="url" url="`+expectedURL+`">🚀</tg-button>`)
+
+	// When LgyBotUsername is unset, no LGY button is rendered.
+	app.Cfg.LgyBotUsername = ""
+	htmlNoLgy, err := app.buildTreeRichMessageHTML(tempDir, 42)
+	require.NoError(t, err)
+	require.NotContains(t, htmlNoLgy, `type="url"`)
 }
